@@ -13,6 +13,7 @@ import {
   type UserProgressStats,
 } from "@/lib/user-progress-cache";
 import { sendSlackMessage } from "@/lib/slack";
+import { inProgressReleaseFilters } from "@/lib/release-in-progress-assignments";
 
 export type TranscriptMarks = {
   by: "REVIEWER" | "FINAL_REVIEWER";
@@ -316,6 +317,65 @@ export const assignTasksToUser = async ({
 
   return assigned;
 };
+
+type TaskReleaseRow = {
+  id: number;
+  state: State;
+  group_id: number;
+  transcriber_id: number | null;
+  reviewer_id: number | null;
+  final_reviewer_id: number | null;
+};
+
+/** Clear in-progress assignee slots for a user in a group (admin group/role change). */
+export async function releaseInProgressAssignmentsForUser(
+  {
+    userId,
+    groupId,
+  }: {
+    userId: number;
+    groupId: number;
+  },
+  tx?: Prisma.TransactionClient
+): Promise<{ releasedCount: number }> {
+  const client = tx ?? prisma;
+
+  const tasks = await client.task.findMany({
+    where: { OR: inProgressReleaseFilters(userId, groupId) },
+    select: {
+      id: true,
+      state: true,
+      group_id: true,
+      transcriber_id: true,
+      reviewer_id: true,
+      final_reviewer_id: true,
+    },
+  });
+
+  const roles: Role[] = ["TRANSCRIBER", "REVIEWER", "FINAL_REVIEWER"];
+  for (const role of roles) {
+    const { workingState, idField } = TASK_RULES[role];
+    const matching = tasks.filter(
+      (t: TaskReleaseRow) =>
+        t.state === workingState &&
+        t[idField as keyof TaskReleaseRow] === userId
+    );
+    if (matching.length === 0) continue;
+
+    await client.task.updateMany({
+      where: { id: { in: matching.map((t) => t.id) } },
+      data: { [idField]: null },
+    });
+
+    for (const task of matching) {
+      const before = toTaskProgressSnapshot(task);
+      const after = toTaskProgressSnapshot({ ...task, [idField]: null });
+      applyTaskTransitionToProgressCache(before, after);
+    }
+  }
+
+  return { releasedCount: tasks.length };
+}
 
 // state change (data-driven)
 export type TaskActionType = "submit" | "reject" | "save" | "trash" | "assign";
