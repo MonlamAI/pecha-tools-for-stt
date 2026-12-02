@@ -13,6 +13,8 @@ import {
 import { buildDateFilter } from "@/lib/reportDateRange";
 // [Reason] Admin authorization source for user-management mutations.
 import { getSessionUser } from "@/lib/auth/requireUser";
+import { userAssignmentScopeChanged } from "@/lib/release-in-progress-assignments";
+import { releaseInProgressAssignmentsForUser } from "@/service/task-service";
 
 const levenshtein = require("fast-levenshtein");
 
@@ -150,9 +152,35 @@ export const editUser = async (id, formData) => {
     if (userByName) return { error: "User already exists with the same username" };
     if (userByEmail) return { error: "User already exists with the same email" };
 
-    const updatedUser = await prisma.user.update({
+    const existing = await prisma.user.findUnique({
       where: { id: userId },
-      data: { name, email, group_id: parseInt(groupId), role, slack_user_id },
+      select: { group_id: true, role: true },
+    });
+    if (!existing) return { error: "User not found" };
+
+    const newGroupId = parseInt(groupId);
+    const scopeChanged = userAssignmentScopeChanged(
+      { group_id: existing.group_id, role: existing.role },
+      { group_id: newGroupId, role }
+    );
+
+    const updatedUser = await prisma.$transaction(async (tx) => {
+      if (scopeChanged && existing.group_id > 0) {
+        await releaseInProgressAssignmentsForUser(
+          { userId, groupId: existing.group_id },
+          tx
+        );
+      }
+      return tx.user.update({
+        where: { id: userId },
+        data: {
+          name,
+          email,
+          group_id: newGroupId,
+          role,
+          slack_user_id,
+        },
+      });
     });
 
     revalidatePath("/dashboard/user");
